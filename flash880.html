@@ -92,9 +92,13 @@
     <label for="modelSelect">Radio Model</label>
     <select id="modelSelect">
       <option value="rt880">Radtel RT-880</option>
-      <option value="uv98">iRadio UV-98</option>
+      <option value="uv98">iRadio UV-98 (international)</option>
+      <option value="uv98cn">iRadio UV98 Plus (中国版 / China)</option>
     </select>
 
+    <p class="hint">Connect the programming cable. Hold PTT while powering on the radio.
+      After a handshake test, power off and enter bootloader mode again before flashing.</p>
+    <button id="probeButton" class="secondary" disabled>Test Handshake</button>
     <label for="firmwareFile">Firmware File (.bin)</label>
     <input id="firmwareFile" type="file" accept=".bin" />
     <div class="hint" id="fileLabel">No file selected.</div>
@@ -106,9 +110,12 @@
 
     <progress id="flashProgress" value="0" max="100"></progress>
     <div class="status" id="statusText">Status: Ready</div>
-    <div class="status"><a href='https://nicsure.github.io/RT880-WebSerial-Firmware-Flasher/RT-880-V1.14.bin'>Download V1.14</a></div>
-    <div class="status"><a href='https://nicsure.github.io/RT880-WebSerial-Firmware-Flasher/RT-880-V1.15.bin'>Download V1.15</a></div>
-    <div class="status"><a href='https://nicsure.github.io/RT880-WebSerial-Firmware-Flasher/RT-880-V1.16.bin'>Download V1.16</a></div>
+    <details><summary>Serial log</summary><pre id="trace" style="overflow:auto; max-height:16em"></pre></details>
+    <div id="stockLinks">
+    <div class="status"><a href='RT-880-V1.14.bin'>RT-880 firmware V1.14</a></div>
+    <div class="status"><a href='RT-880-V1.15.bin'>RT-880 firmware V1.15</a></div>
+    <div class="status"><a href='RT-880-V1.16.bin'>RT-880 firmware V1.16</a></div>
+    </div>
   </div>
 
   <script>
@@ -123,10 +130,23 @@
     const statusText = document.getElementById("statusText");
     const flashProgress = document.getElementById("flashProgress");
 
+    const probeButton = document.getElementById("probeButton");
+    const trace = document.getElementById("trace");
+    const profiles = {
+      rt880: { seed: 0x52, connects: 2 },
+      uv98: { seed: 0x00, connects: 2 },
+      uv98cn: { seed: 0x43, connects: 3 },
+    };
+    const blockSize = 1024;
+    const cnImageSize = 246 * blockSize;
+    const hex = (bytes) => Array.from(bytes, b => b.toString(16).padStart(2, "0").toUpperCase()).join(" ");
+    const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+    let busy = false;
     let port = null;
     let reader = null;
     let writer = null;
     let readBuffer = [];
+    let pendingRead = null;
     let abortRequested = false;
 
     const setStatus = (message) => {
@@ -139,9 +159,7 @@
       setStatus(`Progress: ${value}%`);
     };
 
-    const getModelChecksumSeed = () => (modelSelect.selectedIndex === 1 ? 0x00 : 0x52);
-
-    const constructPacket = (type, address, data) => {
+    const constructPacket = (type, address, data, seed) => {
       const count = data.length;
       const packet = new Uint8Array(count + 4);
       const checksumIndex = packet.length - 1;
@@ -149,7 +167,7 @@
       packet[1] = (address >> 8) & 0xff;
       packet[2] = address & 0xff;
       packet.set(data, 3);
-      let checksum = getModelChecksumSeed();
+      let checksum = seed;
       for (let i = 0; i < checksumIndex; i += 1) {
         checksum = (checksum + packet[i]) & 0xff;
       }
@@ -157,197 +175,201 @@
       return packet;
     };
 
-    const readByte = async (timeoutMs) => {
-      if (readBuffer.length > 0) {
-        return readBuffer.shift();
-      }
-      const readPromise = reader.read().then(({ value, done }) => {
-        if (done || !value || value.length === 0) {
-          return null;
+    function log(message) {
+      trace.append(document.createTextNode(message + "\n"));
+    }
+
+    function checkAbort() {
+      if (abortRequested) throw new Error("Operation aborted");
+    }
+
+    // Keep a single outstanding read across the initial connect retry windows.
+    // A timeout must not leave another reader consuming the next reply.
+    async function readByte(timeoutMs) {
+      checkAbort();
+      if (!readBuffer.length) {
+        pendingRead ??= reader.read();
+        let timer;
+        let result;
+        try {
+          result = await Promise.race([
+            pendingRead,
+            new Promise(resolve => { timer = setTimeout(() => resolve(null), timeoutMs); }),
+          ]);
+        } finally {
+          clearTimeout(timer);
         }
-        readBuffer = readBuffer.concat([...value]);
-        return readBuffer.shift();
-      });
-      const timeoutPromise = new Promise((resolve) => {
-        setTimeout(() => resolve("timeout"), timeoutMs);
-      });
-      return Promise.race([readPromise, timeoutPromise]);
-    };
-
-    const getAck = async () => {
-      const response = await readByte(5000);
-      if (response === 0x06) {
-        return true;
+        checkAbort();
+        if (!result) return null;
+        pendingRead = null;
+        if (result.done || !result.value.length) throw new Error("Serial input closed");
+        readBuffer = Array.from(result.value);
+        log("RX " + hex(result.value.slice(0, 32)) + (result.value.length > 32 ? " …" : ""));
       }
-      if (response === "timeout") {
-        setStatus("COM Port Timeout");
-      } else if (response === null) {
-        setStatus("COM Port Read Error/Abort");
-      } else {
-        setStatus("Bad Acknowledgement");
-      }
-      return false;
-    };
+      return readBuffer.shift();
+    }
 
-    const writePacket = async (packet) => {
+    async function writePacket(stage, packet) {
+      checkAbort();
+      setStatus(stage);
+      log(stage + " TX " + (packet.length === 5 ? hex(packet)
+        : hex(packet.slice(0, 3)) + " … " + hex(packet.slice(-1))));
+      await writer.write(packet);
+    }
+
+    function requireAck(byte, stage) {
+      if (byte === 0x06) return;
+      if (byte === null) throw new Error(stage + " timed out waiting for 06");
+      throw new Error(stage + " expected 06, received " + hex([byte]) + (byte === 0xff ? " (NAK)" : ""));
+    }
+
+    async function handshake(profile, cn) {
+      const connect = constructPacket(0x39, 0x3305, [0x10], profile.seed);
+      for (let n = 1; n <= profile.connects; n++) {
+        const stage = "Connect " + n + "/" + profile.connects;
+        const initial = cn && n === 1;
+        const attempts = initial ? 4 : 1;
+        for (let i = 1; i <= attempts; i++) {
+          await writePacket(stage + (i > 1 ? " retry " + (i - 1) : ""), connect);
+          // The OEM receive handler pauses after writing connect #2 and #3.
+          if (cn && n > 1) await delay(50);
+          const deadline = performance.now() + (initial ? 200 : 5000);
+          let byte;
+          do {
+            byte = await readByte(Math.max(0, deadline - performance.now()));
+          } while (initial && byte === 0 && performance.now() < deadline);
+          if (initial && (byte === 0 || byte === null) && i < attempts) continue;
+          requireAck(byte, stage);
+          break;
+        }
+      }
+    }
+
+    async function transfer(profile, cn, image) {
+      await writePacket("Start update", constructPacket(0x39, 0x3305, [0x55], profile.seed));
+      if (cn) await delay(10);
+      requireAck(await readByte(5000), "Start update");
+      for (let offset = 0; offset < image.length; offset += blockSize) {
+        const stage = "Block " + (offset / blockSize + 1) + "/" + (image.length / blockSize);
+        const block = image.subarray(offset, offset + blockSize);
+        await writePacket(stage, constructPacket(0x57, offset, block, profile.seed));
+        if (cn) await delay(20);
+        if (cn && offset + blockSize === image.length) {
+          // The domestic updater closes here, without requiring a final ACK.
+          const last = await readByte(500);
+          if (last !== null) requireAck(last, stage);
+          updateProgress(image.length, image.length);
+          setStatus(last === null ? "All 246 blocks sent; final block unconfirmed. Reboot to verify."
+            : "All 246 blocks acknowledged. Reboot to verify.");
+          return;
+        }
+        requireAck(await readByte(5000), stage);
+        updateProgress(offset + blockSize, image.length);
+      }
+      requireAck(await readByte(5000), "Final acknowledgement");
+      setStatus("Firmware Flash Finished Okay");
+    }
+
+    function refreshControls() {
+      connectButton.disabled = busy || !("serial" in navigator);
+      disconnectButton.disabled = busy || !port;
+      probeButton.disabled = busy || !port;
+      flashButton.disabled = busy || !port || !firmwareFileInput.files.length;
+      abortButton.disabled = !busy || abortRequested;
+      firmwareFileInput.disabled = busy;
+      modelSelect.disabled = busy;
+      document.getElementById("stockLinks").hidden = modelSelect.value === "uv98cn";
+    }
+
+    async function run(probeOnly) {
+      if (busy || !port) return;
+      const profile = profiles[modelSelect.value];
+      const cn = modelSelect.value === "uv98cn";
+      busy = true;
+      abortRequested = false;
+      refreshControls();
+      trace.textContent = "";
+      flashProgress.value = 0;
+      log(modelSelect.value + " / 115200 8N1 / " + (probeOnly ? "handshake test" : "flash"));
+      let opened = false;
       try {
-        await writer.write(packet);
-        return true;
-      } catch (error) {
-        setStatus("COM Port Write Error/Abort");
-        return false;
-      }
-    };
-
-    const openPort = async () => {
-      if (!port) {
-        return false;
-      }
-      if (!port.readable || !port.writable) {
+        let image;
+        if (!probeOnly) {
+          const file = firmwareFileInput.files[0];
+          if (!file || !file.size || (cn && file.size > cnImageSize)) {
+            throw new Error(cn ? "Select a UV98 Plus China application BIN (1–251904 bytes)" : "Select a nonempty BIN");
+          }
+          image = new Uint8Array(cn ? cnImageSize : Math.ceil(file.size / blockSize) * blockSize);
+          image.set(new Uint8Array(await file.arrayBuffer()));
+          if (cn) {
+            const vectors = new DataView(image.buffer);
+            const stack = vectors.getUint32(0, true);
+            const reset = vectors.getUint32(4, true);
+            if (stack >>> 28 !== 2 || !(reset & 1) || reset < 0x08002801 || reset >= 0x08002800 + file.size) {
+              throw new Error("Expected an application BIN linked at 0x08002800 for UV98 Plus China");
+            }
+          }
+          checkAbort();
+        }
         await port.open({ baudRate: 115200, dataBits: 8, stopBits: 1, parity: "none" });
-      }
-      writer = port.writable.getWriter();
-      reader = port.readable.getReader();
-      readBuffer = [];
-      return true;
-    };
-
-    const closePort = async () => {
-      try {
+        opened = true;
+        if (cn) await port.setSignals({ dataTerminalReady: true, requestToSend: false });
+        reader = port.readable.getReader();
+        writer = port.writable.getWriter();
+        await handshake(profile, cn);
+        if (probeOnly) {
+          setStatus("Handshake acknowledged. Power off and re-enter bootloader mode before flashing.");
+        } else {
+          await transfer(profile, cn, image);
+        }
+      } catch (error) {
+        setStatus(abortRequested ? "Operation aborted" : error.message);
+      } finally {
         if (reader) {
-          await reader.cancel();
+          try { await reader.cancel(); } catch { /* Port may have been unplugged. */ }
           reader.releaseLock();
         }
-      } catch (error) {
-        // Ignore close errors.
-      }
-      try {
-        if (writer) {
-          writer.releaseLock();
+        if (writer) writer.releaseLock();
+        if (opened) {
+          try { await port.close(); } catch { /* Port may have been unplugged. */ }
         }
-      } catch (error) {
-        // Ignore close errors.
+        log(statusText.textContent);
+        reader = writer = pendingRead = null;
+        readBuffer = [];
+        busy = false;
+        refreshControls();
       }
-      reader = null;
-      writer = null;
-      if (port) {
-        try {
-          await port.close();
-        } catch (error) {
-          // Ignore close errors.
-        }
-      }
-    };
-
-    const padFirmware = (data) => {
-      const paddedLength = Math.ceil(data.length / 1024) * 1024;
-      const padded = new Uint8Array(paddedLength);
-      padded.set(data, 0);
-      return padded;
-    };
-
-    const flashFirmware = async (firmwareData) => {
-      abortRequested = false;
-      setStatus("Starting flash");
-      flashProgress.value = 0;
-      const padded = padFirmware(firmwareData);
-
-      if (!(await openPort())) {
-        setStatus("Cannot open port");
-        return;
-      }
-
-      try {
-        setStatus("Erasing Flash");
-        const eraseStageOne = constructPacket(0x39, 0x3305, new Uint8Array([0x10]));
-        if (!await writePacket(eraseStageOne) || !await getAck()) return;
-        if (!await writePacket(eraseStageOne) || !await getAck()) return;
-        const eraseStageTwo = constructPacket(0x39, 0x3305, new Uint8Array([0x55]));
-        if (!await writePacket(eraseStageTwo) || !await getAck()) return;
-
-        for (let offset = 0; offset < padded.length; offset += 1024) {
-          if (abortRequested) {
-            setStatus("Flash aborted");
-            return;
-          }
-          const chunk = padded.slice(offset, offset + 1024);
-          const packet = constructPacket(0x57, offset, chunk);
-          if (!await writePacket(packet) || !await getAck()) return;
-          updateProgress(offset, padded.length - 1024);
-        }
-        if (!await getAck()) return;
-        setStatus("Firmware Flash Finished Okay");
-      } finally {
-        await closePort();
-      }
-    };
+    }
 
     connectButton.addEventListener("click", async () => {
       try {
         port = await navigator.serial.requestPort();
         portLabel.textContent = "Port selected";
-        flashButton.disabled = !firmwareFileInput.files.length;
-        disconnectButton.disabled = false;
         setStatus("Port selected");
       } catch (error) {
-        setStatus("Port selection canceled");
+        setStatus(error.message);
       }
+      refreshControls();
     });
-
-    disconnectButton.addEventListener("click", async () => {
-      await closePort();
+    disconnectButton.addEventListener("click", () => {
       port = null;
       portLabel.textContent = "No port selected.";
-      flashButton.disabled = true;
-      disconnectButton.disabled = true;
       setStatus("Disconnected");
+      refreshControls();
     });
-
     firmwareFileInput.addEventListener("change", () => {
-      const file = firmwareFileInput.files[0];
-      if (file) {
-        fileLabel.textContent = file.name;
-        flashButton.disabled = !port;
-        setStatus("Firmware file selected");
-      } else {
-        fileLabel.textContent = "No file selected.";
-        flashButton.disabled = true;
-      }
+      fileLabel.textContent = firmwareFileInput.files[0]?.name || "No file selected.";
+      refreshControls();
     });
-
-    flashButton.addEventListener("click", async () => {
-      const file = firmwareFileInput.files[0];
-      if (!port) {
-        setStatus("Please select a serial port.");
-        return;
-      }
-      if (!file) {
-        setStatus("Please select a firmware file.");
-        return;
-      }
-      flashButton.disabled = true;
-      abortButton.disabled = false;
-      connectButton.disabled = true;
-      firmwareFileInput.disabled = true;
-      modelSelect.disabled = true;
-      try {
-        const buffer = await file.arrayBuffer();
-        await flashFirmware(new Uint8Array(buffer));
-      } catch (error) {
-        setStatus("Error reading firmware file.");
-      } finally {
-        flashButton.disabled = false;
-        abortButton.disabled = true;
-        connectButton.disabled = false;
-        firmwareFileInput.disabled = false;
-        modelSelect.disabled = false;
-      }
-    });
-
+    modelSelect.addEventListener("change", refreshControls);
+    probeButton.addEventListener("click", () => run(true));
+    flashButton.addEventListener("click", () => run(false));
     abortButton.addEventListener("click", async () => {
       abortRequested = true;
-      await closePort();
-      setStatus("Abort requested");
+      refreshControls();
+      if (reader) {
+        try { await reader.cancel(); } catch { /* The operation also releases the port. */ }
+      }
     });
 
     if (!("serial" in navigator)) {
